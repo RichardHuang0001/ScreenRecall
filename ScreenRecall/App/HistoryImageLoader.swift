@@ -21,17 +21,19 @@ actor HistoryImageLoader {
     init(sink: PersistentCaptureSink) { self.sink = sink }
 
     func load(assetID: String, maximumPixelSize: Int) async throws -> DecodedHistoryImage {
+        try Task.checkCancellation()
         await acquireSlot()
         defer { releaseSlot() }
         try Task.checkCancellation()
         let url = try await sink.acquireAssetURL(assetID)
         do {
+            try Task.checkCancellation()
             let size = max(64, min(maximumPixelSize, 4096))
             let result = try await Task.detached(priority: .utility) {
                 try Self.decode(url: url, maximumPixelSize: size)
             }.value
-            await sink.releaseAsset(assetID)
             try Task.checkCancellation()
+            await sink.releaseAsset(assetID)
             return result
         } catch {
             await sink.releaseAsset(assetID)

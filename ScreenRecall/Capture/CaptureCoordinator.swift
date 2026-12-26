@@ -17,6 +17,8 @@ actor CaptureCoordinator {
     private let permission: any CapturePermissionChecking
     private let onUpdate: @Sendable (CaptureSnapshot) -> Void
     private let backendTimeoutNanoseconds: UInt64
+    private let storageRetryDelay: Duration
+    private var retryStorageAfter: ContinuousClock.Instant?
 
     private var state: CaptureState = .idle
     private var batchInFlight: UUID?
@@ -33,11 +35,13 @@ actor CaptureCoordinator {
 
     init(provider: any CaptureProviding, sink: any CaptureConsuming, scheduler: CaptureScheduler,
          permission: any CapturePermissionChecking, backendTimeoutSeconds: Double = 10,
+         storageRetryDelay: Duration = .seconds(60),
          onUpdate: @escaping @Sendable (CaptureSnapshot) -> Void = { _ in }) {
         self.provider = provider
         self.sink = sink
         self.scheduler = scheduler
         self.permission = permission
+        self.storageRetryDelay = storageRetryDelay
         self.onUpdate = onUpdate
         backendTimeoutNanoseconds = UInt64(max(0.01, backendTimeoutSeconds) * 1_000_000_000)
     }
@@ -101,6 +105,7 @@ actor CaptureCoordinator {
         publish()
         await scheduler.stop()
         try await sink.clearHistory(minimumGeneration: generation)
+        lastBatch = nil
     }
 
     /// A rule change revokes the current batch, including frames already committed by it.
@@ -121,9 +126,9 @@ actor CaptureCoordinator {
     /// Called after all queued setting changes have applied, so no intermediate rule set runs.
     func finishPrivacyUpdates() async {
         privacyUpdateInProgress = false
-        guard state != .backendStalled, state != .storageUnavailable else { return }
+        guard state != .backendStalled else { return }
         if wantsCapture { await start() }
-        else if systemPauseReasons.isEmpty {
+        else {
             state = privacyWasIdle ? .idle : .pausedByUser
             publish()
         }
@@ -142,8 +147,7 @@ actor CaptureCoordinator {
     }
 
     func resumeFromSystem(_ reason: String) async {
-        systemPauseReasons.remove(reason)
-        guard systemPauseReasons.isEmpty, wantsCapture else { return }
+        guard systemPauseReasons.remove(reason) != nil, systemPauseReasons.isEmpty, wantsCapture else { return }
         await start()
     }
 
@@ -164,6 +168,12 @@ actor CaptureCoordinator {
             skippedBusy += 1
             publish()
             return
+        }
+        // Use the existing timer to retry transient storage errors. No extra polling while paused.
+        if state == .storageUnavailable, trigger == .scheduled, wantsCapture,
+           !privacyUpdateInProgress, systemPauseReasons.isEmpty,
+           let retryStorageAfter, ContinuousClock.now >= retryStorageAfter {
+            state = .ready
         }
         guard state == .ready else {
             skippedUnavailable += 1
@@ -203,6 +213,8 @@ actor CaptureCoordinator {
                 prepareWatchdog.cancel()
                 throw error
             }
+            // Privacy changes or clear can invalidate this request during display discovery.
+            guard generation == captureGeneration else { throw CancellationError() }
             expectedCount = displays.count
             if displays.isEmpty { throw CoordinatorError.noDisplays }
             do {
@@ -258,13 +270,9 @@ actor CaptureCoordinator {
                 }
             }
         } catch {
-            errorSummary = error.localizedDescription
+            if generation == captureGeneration { errorSummary = error.localizedDescription }
         }
         await provider.finishBatch(batchID)
-        if storageFailed {
-            state = .storageUnavailable
-            await scheduler.stop()
-        }
         if generation != captureGeneration || state == .backendStalled { interrupted = true }
         let successes = outcomes.filter(\.succeeded).count
         let status: CaptureBatchStatus = interrupted ? .interrupted :
@@ -276,13 +284,24 @@ actor CaptureCoordinator {
         do {
             try await sink.finish(summary, generation: generation)
         } catch {
+            storageFailed = true
+        }
+        if storageFailed && generation == captureGeneration {
             state = .storageUnavailable
-            await scheduler.stop()
+            retryStorageAfter = ContinuousClock.now.advanced(by: storageRetryDelay)
         }
         completedBatches += 1
         lastBatch = summary
         batchInFlight = nil
         activeBackendCall = nil
+        // The watchdog revoked this batch. Rearm only after its backend call and cleanup returned.
+        if state == .backendStalled && wantsCapture {
+            state = .pausedBySystem
+            if !privacyUpdateInProgress {
+                await start()
+                return
+            }
+        }
         if state == .capturing { state = .ready }
         publish()
     }

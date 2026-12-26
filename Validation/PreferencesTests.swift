@@ -8,6 +8,12 @@ enum PreferencesTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         var preferences = AppPreferences(defaults: defaults)
         precondition(!preferences.captureEnabled, "first launch must not capture")
+        precondition(preferences.isNewInstall(hasDatabase: false))
+        precondition(!preferences.isNewInstall(hasDatabase: true))
+        preferences.pendingPermissionIntro = true
+        precondition(!preferences.isNewInstall(hasDatabase: false) && !preferences.captureEnabled)
+        preferences.pendingPermissionIntro = false
+        precondition(!preferences.isNewInstall(hasDatabase: false))
         preferences.captureEnabled = true
         precondition(AppPreferences(defaults: defaults).captureEnabled, "consent was not persisted")
         preferences.excludedBundleIDs = ["com.apple.Safari", "com.apple.Mail"]

@@ -65,15 +65,19 @@ actor PersistentCaptureSink: CaptureConsuming {
             for asset in staged {
                 let final = try fileStore.resolve(asset.relativePath)
                 let source = try fileStore.resolve(asset.stagingPath)
-                if fileStore.exists(final) {
+                if try fileStore.exists(final) {
+                    // A failed database commit must leave the moved image available for retry.
                     do {
                         try fileStore.verify(final, width: asset.width, height: asset.height, bytes: asset.byteCount)
-                        try repository.promoteAsset(id: asset.id)
-                        try fileStore.removeIfExists(source)
+                    } catch AssetStoreError.invalidFile {
+                        // Keep the file until normal retention, without blocking other batches.
+                        try repository.markUnreadableStaging(asset)
                         continue
-                    } catch { /* Invalid or stale file is removed below. */ }
+                    }
+                    try repository.promoteAsset(id: asset.id)
+                    try fileStore.removeIfExists(source)
+                    continue
                 }
-                try fileStore.removeIfExists(final)
                 try fileStore.pruneEmptyAssetParents(of: final)
                 try fileStore.removeIfExists(source)
                 try repository.removeUncommittedAsset(asset, reason: "incomplete file commit recovered")
@@ -120,6 +124,7 @@ actor PersistentCaptureSink: CaptureConsuming {
 
     func discard(_ asset: CapturedAsset) {
         // 若已完成原子移动，原暂存路径不存在；恢复器负责处理数据库中留存的 staging 行。
+        guard (try? fileStore.stagingRelativePath(asset.stagingURL)) != nil else { return }
         try? fileStore.removeIfExists(asset.stagingURL)
     }
 
@@ -138,7 +143,8 @@ actor PersistentCaptureSink: CaptureConsuming {
         minimumGeneration = max(minimumGeneration, generation)
         try recover()
         try repository.markBatchesOverlappingPrivacyChange(capturedSince)
-        try drainDeletingBatches()
+        do { try drainDeletingBatches() }
+        catch StorageError.protectedAsset { /* Marked rows are hidden. The last reader resumes deletion. */ }
     }
 
     func clearHistory(minimumGeneration: UInt64) throws {
@@ -161,9 +167,14 @@ actor PersistentCaptureSink: CaptureConsuming {
         return try repository.latestSuccessfulDate()
     }
 
-    func history(limit: Int = 50, before: HistoryCursor? = nil) throws -> [StoredBatch] {
+    func historyUsage() throws -> (bytes: Int64, oldest: Date?) {
         try recover()
-        return try repository.history(limit: max(1, min(limit, 100)), before: before)
+        return (try repository.totalBytes(), try repository.oldestAvailableDate())
+    }
+
+    func history(limit: Int = 50, before: HistoryCursor? = nil, since: Date? = nil) throws -> [StoredBatch] {
+        try recover()
+        return try repository.history(limit: max(1, min(limit, 100)), before: before, since: since)
     }
 
     func frames(batchID: String) throws -> [StoredFrame] {
@@ -232,17 +243,19 @@ actor PersistentCaptureSink: CaptureConsuming {
         if protectedAssets.isEmpty { try? drainDeletingBatches() }
     }
 
+    /// Committed files have already passed ImageIO validation. Background checks only
+    /// reconcile missing files, without opening image contents or deleting unreadable files.
+    private func auditPresence(_ asset: StoredAsset) throws {
+        guard protectedAssets[asset.id] == nil else { return }
+        let url = try fileStore.resolve(asset.relativePath)
+        if try !fileStore.exists(url) { try repository.markMissing(asset) }
+    }
+
     @discardableResult
     func auditReadyAssets(limit: Int, offset: Int) throws -> Int {
         let assets = try repository.readyAssets(limit: limit, offset: offset)
         for asset in assets {
-            if protectedAssets[asset.id] != nil { continue }
-            let url = try fileStore.resolve(asset.relativePath)
-            do { try fileStore.verify(url, width: asset.width, height: asset.height, bytes: asset.byteCount) }
-            catch {
-                try fileStore.removeIfExists(url)
-                try repository.markMissing(asset)
-            }
+            try auditPresence(asset)
         }
         return assets.count
     }
@@ -258,13 +271,7 @@ actor PersistentCaptureSink: CaptureConsuming {
         }
         for asset in assets {
             auditCursor = asset.id
-            if protectedAssets[asset.id] != nil { continue }
-            let url = try fileStore.resolve(asset.relativePath)
-            do { try fileStore.verify(url, width: asset.width, height: asset.height, bytes: asset.byteCount) }
-            catch {
-                try fileStore.removeIfExists(url)
-                try repository.markMissing(asset)
-            }
+            try auditPresence(asset)
         }
         return assets.count
     }
@@ -287,16 +294,19 @@ actor PersistentCaptureSink: CaptureConsuming {
     private func cleanupOrphanStaging() throws {
         // 仅检查小型 staging 区，不扫描历史 assets 目录。
         let referenced = Set(try repository.assets(state: "staging", limit: 100).map(\.stagingPath))
-        let folders = try FileManager.default.contentsOfDirectory(at: paths.staging, includingPropertiesForKeys: nil)
+        let manager = FileManager.default
+        let staging = try fileStore.resolve("staging/")
+        let folders = try manager.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
         for folder in folders {
-            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-            for file in files {
-                let relative = try? fileStore.stagingRelativePath(file)
-                if relative == nil || !referenced.contains(relative!) { try fileStore.removeIfExists(file) }
+            let attributes = try manager.attributesOfItem(atPath: folder.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else { continue }
+            for file in try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                guard let relative = try? fileStore.stagingRelativePath(file),
+                      !referenced.contains(relative) else { continue }
+                try fileStore.removeIfExists(file)
             }
-            if (try? FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty) == true {
-                try fileStore.removeIfExists(folder)
-            }
+            // Only remove an empty batch directory.
+            _ = rmdir(folder.path)
         }
     }
 

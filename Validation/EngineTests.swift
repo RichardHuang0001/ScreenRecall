@@ -18,16 +18,20 @@ private final class TogglePermission: CapturePermissionChecking, @unchecked Send
 private enum FakeError: Error { case captureFailed }
 
 private actor FakeProvider: CaptureProviding {
-    enum Mode: Equatable { case normal, failSecond, holdFirst, holdSecond }
+    enum Mode: Equatable { case normal, failSecond, holdFirst, holdSecond, holdPreparation }
     var mode: Mode
     private(set) var captureCalls = 0
+    var isWaiting: Bool { heldContinuation != nil }
     private(set) var excludedBundleIDs: Set<String> = []
     private var heldContinuation: CheckedContinuation<Void, Never>?
 
     init(mode: Mode) { self.mode = mode }
 
-    func prepareBatch(_ batchID: UUID) -> [DisplayDescriptor] {
-        [DisplayDescriptor(id: 1, order: 0, pixelWidth: 100, pixelHeight: 100, pointPixelScale: 1),
+    func prepareBatch(_ batchID: UUID) async -> [DisplayDescriptor] {
+        if mode == .holdPreparation {
+            await withCheckedContinuation { heldContinuation = $0 }
+        }
+        return [DisplayDescriptor(id: 1, order: 0, pixelWidth: 100, pixelHeight: 100, pointPixelScale: 1),
          DisplayDescriptor(id: 2, order: 1, pixelWidth: 100, pixelHeight: 100, pointPixelScale: 1)]
     }
 
@@ -80,11 +84,13 @@ private actor FakeSink: CaptureConsuming {
 }
 
 private actor FailingSink: CaptureConsuming {
-    enum Mode: Equatable { case begin, consume }
+    enum Mode: Equatable { case begin, consume, beginOnce }
+    private(set) var attempts = 0
     let mode: Mode
     init(mode: Mode) { self.mode = mode }
     func beginBatch(_ batchID: UUID, startedAt: Date, displays: [DisplayDescriptor], generation: UInt64) throws {
-        if mode == .begin { throw FakeError.captureFailed }
+        attempts += 1
+        if mode == .begin || (mode == .beginOnce && attempts == 1) { throw FakeError.captureFailed }
     }
     func consume(_ asset: CapturedAsset, batchID: UUID, generation: UInt64) throws {
         if mode == .consume { throw FakeError.captureFailed }
@@ -108,14 +114,17 @@ enum EngineTests {
             try await duplicateTriggerAndPartialFailure()
             try await pauseInvalidatesLateCapture()
             try await privacyUpdateRevokesPartiallyCommittedBatch()
+            try await privacyUpdateDuringPreparation()
             try await privacyUpdateKeepsNeverEnabledState()
             try await stalledBackendNeverOverlaps()
+            try await lateBackendRespectsPauses()
             try await deniedPermissionDoesNotCapture()
             try await storageFailureStopsBatch()
+            try await transientStorageRecovery()
             try await systemPauseCancelsAndResumesOnlyWhenRequested()
             try await permissionRevocationStopsAndRechecks()
             try await timerStops()
-            print("PASS: duplicate trigger, partial failure, generation cancellation, privacy update revocation, backend stall, permission denial and revocation, storage failure stop, system pause and resume, timer stop")
+            print("PASS: duplicate trigger, partial failure, generation cancellation, privacy update revocation, backend stall, permission denial and revocation, storage failure backoff and recovery, system pause and resume, timer stop")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -157,6 +166,29 @@ enum EngineTests {
         try expect(await sink.retainedByBatch.isEmpty, "late image was retained after rule update")
         await coordinator.requestCapture(.manual)
         try expect(await sink.retainedByBatch.values.reduce(0, +) == 2, "new batch did not capture under updated rules")
+        await coordinator.stop()
+    }
+
+    private static func privacyUpdateDuringPreparation() async throws {
+        let provider = FakeProvider(mode: .holdPreparation)
+        // Any attempt to begin the stale batch would produce a storage error.
+        let coordinator = CaptureCoordinator(provider: provider, sink: FailingSink(mode: .begin),
+                                             scheduler: CaptureScheduler(intervalSeconds: 3600), permission: GrantedPermission())
+        await coordinator.start()
+        let capture = Task { await coordinator.requestCapture(.manual) }
+        for _ in 0..<100 {
+            if await provider.isWaiting { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try expect(await provider.isWaiting, "preparation did not start")
+        try await coordinator.updateExcludedBundleIDs(["com.example.Secret"])
+        await coordinator.finishPrivacyUpdates()
+        await provider.release()
+        await capture.value
+        let snapshot = await coordinator.snapshot()
+        try expect(snapshot.state == .ready && snapshot.lastBatch?.status == .interrupted,
+                   "stale preparation disabled new captures")
+        try expect(await provider.captureCalls == 0, "capture ran after privacy change")
         await coordinator.stop()
     }
 
@@ -215,7 +247,7 @@ enum EngineTests {
 
     private static func stalledBackendNeverOverlaps() async throws {
         let provider = FakeProvider(mode: .holdFirst)
-        let coordinator = CaptureCoordinator(provider: provider, sink: FakeSink(), scheduler: CaptureScheduler(intervalSeconds: 3600), permission: GrantedPermission(), backendTimeoutSeconds: 0.1)
+        let coordinator = CaptureCoordinator(provider: provider, sink: FakeSink(), scheduler: CaptureScheduler(intervalSeconds: 1), permission: GrantedPermission(), backendTimeoutSeconds: 0.1)
         await coordinator.start()
         let first = Task { await coordinator.requestCapture(.manual) }
         try await waitForCapture(provider)
@@ -228,9 +260,52 @@ enum EngineTests {
         try expect(await provider.captureCalls == 1, "stalled call overlapped another call")
         await provider.release()
         await first.value
-        try expect((await coordinator.snapshot()).state == .backendStalled, "backend restarted automatically")
-        await coordinator.resetStalledBackend()
-        try expect((await coordinator.snapshot()).state == .idle, "manual reset failed")
+        let recovered = await coordinator.snapshot()
+        try expect(recovered.state == .ready && recovered.lastBatch?.status == .interrupted,
+                   "late backend return left scheduler stalled")
+        for _ in 0..<150 {
+            if await coordinator.snapshot().lastBatch?.status == .complete { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try expect((await coordinator.snapshot()).lastBatch?.status == .complete, "scheduled capture did not resume")
+        await coordinator.stop()
+    }
+
+    private static func lateBackendRespectsPauses() async throws {
+        for reason in ["pause", "clear", "system", "permission", "privacy"] {
+            let provider = FakeProvider(mode: .holdFirst)
+            let sink = FakeSink()
+            let permission = TogglePermission()
+            let coordinator = CaptureCoordinator(provider: provider, sink: sink, scheduler: CaptureScheduler(intervalSeconds: 3600),
+                                                 permission: permission, backendTimeoutSeconds: 0.05)
+            await coordinator.start()
+            let capture = Task { await coordinator.requestCapture(.manual) }
+            try await waitForCapture(provider)
+            for _ in 0..<100 {
+                if await coordinator.snapshot().state == .backendStalled { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            try expect((await coordinator.snapshot()).state == .backendStalled, "watchdog did not run")
+            let expected: CaptureState
+            switch reason {
+            case "pause": await coordinator.pause(); expected = .pausedByUser
+            case "clear": try await coordinator.clearHistory(); expected = .pausedByUser
+            case "system": await coordinator.suspendForSystem("sleep"); expected = .pausedBySystem
+            case "permission": permission.set(false); expected = .awaitingPermission
+            default:
+                try await coordinator.updateExcludedBundleIDs(["com.example.Secret"])
+                expected = .pausedBySystem
+            }
+            await provider.release()
+            await capture.value
+            try expect((await coordinator.snapshot()).state == expected, "late backend ignored " + reason)
+            try expect(await sink.discarded == 1, "late image was not discarded")
+            if reason == "privacy" {
+                await coordinator.finishPrivacyUpdates()
+                try expect((await coordinator.snapshot()).state == .ready, "privacy update stranded the scheduler")
+            }
+            await coordinator.stop()
+        }
     }
 
     private static func timerStops() async throws {
@@ -262,11 +337,29 @@ enum EngineTests {
                                                  scheduler: CaptureScheduler(intervalSeconds: 3600), permission: GrantedPermission())
             await coordinator.start()
             await coordinator.requestCapture(.manual)
-            try expect((await coordinator.snapshot()).state == .storageUnavailable, "storage failure did not stop scheduler")
+            try expect((await coordinator.snapshot()).state == .storageUnavailable, "storage failure was not reported")
+            await coordinator.requestCapture(.scheduled)
+            try expect(await coordinator.snapshot().completedBatches == 1, "retried before storage backoff")
             let count = await provider.captureCalls
             try expect(count == (mode == .begin ? 0 : 1), "storage failure continued to next screen")
             await coordinator.stop()
         }
+    }
+
+    private static func transientStorageRecovery() async throws {
+        let sink = FailingSink(mode: .beginOnce)
+        let coordinator = CaptureCoordinator(provider: FakeProvider(mode: .normal), sink: sink,
+                                             scheduler: CaptureScheduler(intervalSeconds: 1), permission: GrantedPermission(),
+                                             storageRetryDelay: .milliseconds(100))
+        await coordinator.start()
+        await coordinator.requestCapture(.manual)
+        try expect((await coordinator.snapshot()).state == .storageUnavailable, "storage failure not reported")
+        for _ in 0..<150 {
+            if await coordinator.snapshot().lastBatch?.status == .complete { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try expect((await coordinator.snapshot()).lastBatch?.status == .complete, "transient storage error stuck")
+        await coordinator.stop()
     }
 
     private static func systemPauseCancelsAndResumesOnlyWhenRequested() async throws {

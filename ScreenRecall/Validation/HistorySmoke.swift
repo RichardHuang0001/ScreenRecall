@@ -10,6 +10,8 @@ struct HistorySmokeReport: Encodable {
     let thumbnailHeight: Int
     let cacheReleasedOnClose: Bool
     let dateJumpBeforeTarget: Bool
+    let lastHourAcrossPages: Bool
+    let refreshedAfterRetention: Bool
     let originalDataMatches: Bool
     let exportAndReplaceMatch: Bool
 }
@@ -23,7 +25,8 @@ enum HistorySmoke {
         let sink = try PersistentCaptureSink(paths: paths)
         for index in 0..<120 {
             let id = UUID()
-            let date = Date().addingTimeInterval(Double(index - 119) * 30)
+            // Leave a gap around the one-hour boundary to keep the paging test deterministic.
+            let date = Date().addingTimeInterval(Double(index - 119) * 30 - (index < 60 ? 3600 : 0))
             let displays = [DisplayDescriptor(id: 1, order: 0, pixelWidth: index == 119 ? 1200 : 64,
                                               pixelHeight: index == 119 ? 800 : 40, pointPixelScale: 1),
                             DisplayDescriptor(id: 2, order: 1, pixelWidth: 64, pixelHeight: 40, pointPixelScale: 1)]
@@ -73,20 +76,43 @@ enum HistorySmoke {
         try await HistoryAssetActions.export(assetID: assetID, sink: sink, to: exported)
         let replacementMatches = try Data(contentsOf: exported) == expectedData
         let target = model.batches[60].startedAt
-        await model.reload(before: target)
-        let jumpValid = model.batches.first.map { $0.startedAt < target } ?? false
+        let exactPageTarget = model.batches[69].startedAt
+        let expectedHour = model.batches.prefix(60).map(\.id)
+        await model.applyFilter(.past1Hour)
+        await model.loadMore()
+        await model.refreshLatest()
+        let hourValid = model.batches.map(\.id) == expectedHour && !model.hasMore
+        model.selectedCustomDate = exactPageTarget
+        await model.applyFilter(.custom)
+        guard model.batches.count == 50, !model.hasMore else { throw SmokeError.validationFailed }
+        model.selectedCustomDate = target
+        await model.applyFilter(.custom)
+        await model.refreshLatest()
+        let firstPageValid = model.batches.count == 50 && model.batches.allSatisfy { $0.startedAt < target }
+        await model.reload()
+        await model.loadMore()
+        let jumpValid = firstPageValid && model.batches.count == 59 && model.batches.allSatisfy { $0.startedAt < target }
+        // The latest page stays unchanged when retention only removes older pages.
+        await model.applyFilter(.all)
+        await model.loadMore()
+        await model.loadMore()
+        try await sink.enforceRetention(now: Date().addingTimeInterval(23 * 3600))
+        await model.refreshLatest()
+        let retentionValid = model.batches.map(\.id) == expectedHour &&
+            model.batches.last?.startedAt == model.oldestDate && !model.hasMore
         model.clearForClose()
         let report = HistorySmokeReport(firstPage: first, secondPageTotal: second, finalTotal: final,
                                   allRowsHaveTwoScreens: allTwo,
                                   thumbnailWidth: thumb.image.width, thumbnailHeight: thumb.image.height,
                                   cacheReleasedOnClose: model.cache.image(for: assetID) == nil,
-                                  dateJumpBeforeTarget: jumpValid,
+                                  dateJumpBeforeTarget: jumpValid, lastHourAcrossPages: hourValid,
+                                  refreshedAfterRetention: retentionValid,
                                   originalDataMatches: copyData == expectedData,
                                   exportAndReplaceMatch: firstExportMatches && replacementMatches)
         guard report.firstPage == 50, report.secondPageTotal == 100, report.finalTotal == 120,
               report.allRowsHaveTwoScreens, report.thumbnailWidth <= 480, report.thumbnailHeight <= 480,
-              report.cacheReleasedOnClose, report.dateJumpBeforeTarget,
-              report.originalDataMatches, report.exportAndReplaceMatch else { throw SmokeError.validationFailed }
+              report.cacheReleasedOnClose, report.dateJumpBeforeTarget, report.lastHourAcrossPages,
+              report.refreshedAfterRetention, report.originalDataMatches, report.exportAndReplaceMatch else { throw SmokeError.validationFailed }
         return report
     }
 

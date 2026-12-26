@@ -27,7 +27,8 @@ actor MacScreenCaptureProvider: CaptureProviding {
     private var stagingCleaned = false
 
     init(root: URL = FileManager.default.temporaryDirectory.appendingPathComponent("ScreenRecall-Phase1", isDirectory: true),
-         outputFormat: OutputFormat = .jpeg) {
+         outputFormat: OutputFormat = .jpeg, excludedBundleIDs: Set<String> = []) {
+        self.excludedBundleIDs = excludedBundleIDs
         self.root = root
         self.outputFormat = outputFormat
     }

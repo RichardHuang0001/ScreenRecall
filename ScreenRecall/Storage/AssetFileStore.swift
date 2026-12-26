@@ -16,6 +16,8 @@ struct StoragePaths {
         database = self.root.appendingPathComponent("history.sqlite")
         for directory in [self.root, assets, staging] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw AssetStoreError.outsideRoot }
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         }
     }
@@ -50,7 +52,18 @@ struct AssetFileStore {
               relativePath.hasPrefix("assets/") || relativePath.hasPrefix("staging/") else {
             throw AssetStoreError.outsideRoot
         }
-        return paths.root.appendingPathComponent(relativePath)
+        // Recovery and retention must never follow links out of the history tree.
+        var url = paths.root
+        for component in relativePath.split(separator: "/") {
+            url.appendPathComponent(String(component))
+            var info = stat()
+            if lstat(url.path, &info) == 0 {
+                guard info.st_mode & S_IFMT != S_IFLNK else { throw AssetStoreError.outsideRoot }
+            } else if errno != ENOENT {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        return url
     }
 
     func stagingRelativePath(_ url: URL) throws -> String {
@@ -59,7 +72,9 @@ struct AssetFileStore {
         guard candidate.hasPrefix(rootPath), candidate.dropFirst(rootPath.count).hasPrefix("staging/") else {
             throw AssetStoreError.outsideRoot
         }
-        return String(candidate.dropFirst(rootPath.count))
+        let relative = String(candidate.dropFirst(rootPath.count))
+        _ = try resolve(relative)
+        return relative
     }
 
     func verify(_ url: URL, width: Int, height: Int, bytes: Int64) throws {
@@ -96,22 +111,31 @@ struct AssetFileStore {
     }
 
     func removeIfExists(_ url: URL) throws {
-        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        // A corrupt file entry must never cause recursive directory deletion.
+        if unlink(url.path) != 0 && errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     func pruneEmptyAssetParents(of url: URL) throws {
         var directory = url.deletingLastPathComponent()
         while directory.standardizedFileURL.path.hasPrefix(paths.assets.standardizedFileURL.path + "/") {
-            if !FileManager.default.fileExists(atPath: directory.path) {
-                directory = directory.deletingLastPathComponent()
-                continue
+            if rmdir(directory.path) != 0 && errno != ENOENT {
+                if errno == ENOTEMPTY { break }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            let children = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            guard children.isEmpty else { break }
-            try FileManager.default.removeItem(at: directory)
             directory = directory.deletingLastPathComponent()
         }
     }
 
-    func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+    /// A temporary access or I/O failure is not evidence that the image was removed.
+    func exists(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFREG else { throw AssetStoreError.invalidFile }
+            return true
+        }
+        if errno == ENOENT { return false }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
 }

@@ -76,9 +76,8 @@ final class HistoryViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var storageBytes: Int64 = 0
     @Published private(set) var oldestDate: Date?
-    @Published private(set) var totalBatches: Int = 0
 
-    @Published var activeFilter: HistoryTimeFilter = .all
+    @Published private(set) var activeFilter: HistoryTimeFilter = .all
     @Published var selectedCustomDate: Date = Date()
 
     let sink: PersistentCaptureSink
@@ -92,76 +91,93 @@ final class HistoryViewModel: ObservableObject {
         loader = HistoryImageLoader(sink: sink)
     }
 
-    func reload(before date: Date? = nil) async {
-        generation += 1
-        cursor = date.map { HistoryCursor(startedAt: $0, id: "") }
-        batches = []
-        hasMore = true
-        isLoading = false
-        errorMessage = nil
-        await loadMore()
+    private var customUpperBound: HistoryCursor?
+    private var refreshAfterLoad = false
+
+    private var lowerBound: Date? {
+        let now = Date()
+        switch activeFilter {
+        case .today: return Calendar.current.startOfDay(for: now)
+        case .past1Hour: return now.addingTimeInterval(-3600)
+        case .past4Hours: return now.addingTimeInterval(-14400)
+        case .all, .custom: return nil
+        }
     }
 
     func applyFilter(_ filter: HistoryTimeFilter) async {
         activeFilter = filter
-        let now = Date()
-        switch filter {
-        case .all:
-            await reload(before: nil)
-        case .today:
-            let startOfToday = Calendar.current.startOfDay(for: now)
-            await reload(before: nil)
-            // Filter local list to today
-            batches = batches.filter { $0.startedAt >= startOfToday }
-        case .past1Hour:
-            let cutoff = now.addingTimeInterval(-3600)
-            await reload(before: nil)
-            batches = batches.filter { $0.startedAt >= cutoff }
-        case .past4Hours:
-            let cutoff = now.addingTimeInterval(-14400)
-            await reload(before: nil)
-            batches = batches.filter { $0.startedAt >= cutoff }
-        case .custom:
-            await reload(before: selectedCustomDate)
-        }
+        // Keep edits in the date picker separate from the last submitted query.
+        customUpperBound = filter == .custom ? HistoryCursor(startedAt: selectedCustomDate, id: "") : nil
+        await reload()
+    }
+
+    func reload() async {
+        generation += 1
+        cursor = customUpperBound
+        batches = []
+        hasMore = true
+        isLoading = false
+        refreshAfterLoad = false
+        errorMessage = nil
+        await loadMore()
     }
 
     func loadMore() async {
         guard !isLoading, hasMore else { return }
         isLoading = true
+        errorMessage = nil
         let requestGeneration = generation
+        let since = lowerBound
         do {
-            let page = try await sink.history(limit: 50, before: cursor)
+            let pageSize = 50
+            let rows = try await sink.history(limit: pageSize + 1, before: cursor, since: since)
+            let page = rows.prefix(pageSize)
             guard requestGeneration == generation else { return }
+            if let since { batches.removeAll { $0.startedAt < since } }
             batches.append(contentsOf: page)
             cursor = page.last?.cursor
-            hasMore = page.count == 50
-            let status = try await sink.status()
-            storageBytes = status.totalBytes
-            oldestDate = status.oldestAvailableAt
-            totalBatches = status.batchCount
+            hasMore = rows.count > pageSize
+            try await updateUsage(for: requestGeneration)
         } catch {
             if requestGeneration == generation { errorMessage = error.localizedDescription }
         }
-        if requestGeneration == generation { isLoading = false }
+        guard requestGeneration == generation else { return }
+        isLoading = false
+        if refreshAfterLoad {
+            refreshAfterLoad = false
+            await refreshLatest()
+        }
+    }
+
+    private func updateUsage(for requestGeneration: Int) async throws {
+        let usage = try await sink.historyUsage()
+        guard requestGeneration == generation else { return }
+        storageBytes = usage.bytes
+        // Retention may have removed the tail while the timeline was open.
+        // The oldest image date says nothing about failed batches without images.
+        if let oldest = usage.oldest, let last = batches.last, last.startedAt < oldest {
+            batches.removeAll { $0.successCount > 0 && $0.startedAt < oldest }
+        }
+        oldestDate = usage.oldest
     }
 
     /// Called only when a capture finishes while the window is open; no polling timer.
     func refreshLatest() async {
-        guard !isLoading else { return }
+        guard !isLoading else { refreshAfterLoad = true; return }
         let requestGeneration = generation
+        let since = lowerBound
         do {
-            let recent = try await sink.history(limit: 10)
+            let recent = try await sink.history(limit: 10, before: customUpperBound, since: since)
             guard requestGeneration == generation else { return }
-            let known = Set(batches.map(\.id))
-            let added = recent.filter { !known.contains($0.id) }
-            if !added.isEmpty {
-                batches.insert(contentsOf: added, at: 0)
-                let status = try await sink.status()
-                storageBytes = status.totalBytes
-                oldestDate = status.oldestAvailableAt
-                totalBatches = status.batchCount
+            if let since { batches.removeAll { $0.startedAt < since } }
+            if let first = batches.first, let overlap = recent.firstIndex(where: { $0.id == first.id }) {
+                if overlap > 0 { batches.insert(contentsOf: recent.prefix(overlap), at: 0) }
+            } else if !batches.isEmpty || !recent.isEmpty {
+                // No overlap: reload so missed batches cannot leave a hole in pagination.
+                await reload()
+                return
             }
+            try await updateUsage(for: requestGeneration)
         } catch { /* Explicit refresh remains available in the header. */ }
     }
 
@@ -192,6 +208,7 @@ struct HistorySettings {
 }
 
 struct HistoryActions {
+    let requestPermission: () -> Void
     let start: () -> Void
     let pause: () -> Void
     let resume: () -> Void
@@ -204,7 +221,7 @@ struct HistoryActions {
     let quit: () -> Void
 
     @MainActor static let preview = HistoryActions(
-        start: {}, pause: {}, resume: {}, captureNow: {},
+        requestPermission: {}, start: {}, pause: {}, resume: {}, captureNow: {},
         saveSettings: { _, _, _, _ in }, setLoginAtStart: { $0 }, clearHistory: {},
         openDataFolder: {}, runProbe: {}, quit: {})
 }
@@ -214,7 +231,8 @@ final class HistoryControls: ObservableObject {
     @Published private(set) var state: CaptureState = .idle
     @Published private(set) var description = "未启动"
     @Published private(set) var lastBatch: String?
-    @Published private(set) var intervalSeconds: Int = 45
+    @Published var intervalSeconds: Int = 45
+    @Published var clearingHistory = false
 
     func update(state: CaptureState, description: String, lastBatch: String?, intervalSeconds: Int = 45) {
         self.state = state
@@ -413,18 +431,19 @@ private struct HistoryView: View {
                 Button { actions.captureNow() } label: {
                     Label("立即记录", systemImage: "camera")
                 }
-                .disabled(controls.state != .ready)
-                .help("立即执行一批双屏截图（快捷键 ⌘R）")
+                .disabled(controls.state != .ready || controls.clearingHistory)
+                .help("立即记录所有可用屏幕")
 
                 Button(primaryActionTitle) { performPrimaryAction() }
                     .buttonStyle(.borderedProminent)
                     .tint(primaryActionTint)
-                    .disabled(controls.state == .capturing || controls.state == .pausedBySystem)
+                    .disabled(controls.state == .pausedBySystem || controls.clearingHistory)
 
                 Button { showingSettings = true } label: {
                     Image(systemName: "gearshape")
                         .font(.system(size: 14, weight: .medium))
                 }
+                .disabled(controls.clearingHistory)
                 .help("打开设置")
                 .accessibilityLabel("打开设置")
             }
@@ -454,7 +473,7 @@ private struct HistoryView: View {
                             .foregroundStyle(storagePercentage > 85 ? .orange : .secondary)
                     }
                     if let oldest = model.oldestDate {
-                        Text("最早记录：\(HistoryDateText.relativeString(oldest))")
+                        Text("全库最早截图：\(HistoryDateText.relativeString(oldest))")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -507,6 +526,7 @@ private struct HistoryView: View {
                     .font(.caption)
             }
             .help("刷新历史记录")
+            .keyboardShortcut("r", modifiers: .command)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 10)
@@ -551,9 +571,6 @@ private struct HistoryView: View {
                         selection = SelectedHistoryAsset(id: id, batchID: batch.id, displayOrder: order,
                                                          date: batch.startedAt, displayCount: batch.expectedCount)
                     }
-                    .onAppear {
-                        if batch.id == model.batches.last?.id { Task { await model.loadMore() } }
-                    }
                 }
                 if model.isLoading {
                     HStack(spacing: 8) {
@@ -561,15 +578,25 @@ private struct HistoryView: View {
                         Text("加载屏幕历史中…").font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 16)
-                }
-                if let message = model.errorMessage {
-                    Text(message).foregroundStyle(.red).padding()
+                } else if let message = model.errorMessage {
+                    Text(message).foregroundStyle(.red)
+                    Button("重试") {
+                        Task {
+                            if model.hasMore { await model.loadMore() }
+                            else { await model.reload() }
+                        }
+                    }
+                } else if model.hasMore && !model.batches.isEmpty {
+                    // This footer appears only after the previous load has finished.
+                    Button("加载更早的记录") { Task { await model.loadMore() } }
+                        .onAppear { Task { await model.loadMore() } }
+                        .padding(.vertical, 12)
                 }
                 if model.batches.isEmpty && !model.isLoading && model.errorMessage == nil {
                     emptyStateView
                 }
-                if !model.hasMore && !model.batches.isEmpty {
-                    Text("— 已到最早记录 —")
+                if !model.hasMore && !model.batches.isEmpty && model.errorMessage == nil {
+                    Text(model.activeFilter == .all ? "已到最早记录" : "已显示此范围内的全部记录")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .padding(.vertical, 20)
@@ -586,15 +613,21 @@ private struct HistoryView: View {
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.system(size: 48))
                 .foregroundStyle(.tertiary)
-            Text("暂无屏幕历史")
+            Text(model.activeFilter == .all ? "暂无屏幕历史" : "所选时间内没有记录")
                 .font(.headline)
-            Text("启用采集后，ScreenRecall 会在后台按指定间隔安全保存截图。")
+            Text(model.activeFilter == .all ? "启用采集后，ScreenRecall 会在后台按指定间隔保存截图。" : "可以切换时间范围，或查看全部历史。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 380)
-            if controls.state != .ready && controls.state != .capturing {
-                Button("启用记录") { actions.start() }
+            if model.activeFilter != .all {
+                Button("查看全部历史") {
+                    showCustomDatePicker = false
+                    Task { await model.applyFilter(.all) }
+                }
+            } else if controls.state == .idle || controls.state == .pausedByUser {
+                Button(primaryActionTitle) { performPrimaryAction() }
+                    .disabled(controls.clearingHistory)
                     .buttonStyle(.borderedProminent)
                     .padding(.top, 6)
             }
@@ -620,6 +653,8 @@ private struct HistoryView: View {
         switch controls.state {
         case .ready, .capturing: "暂停记录"
         case .pausedByUser: "继续记录"
+        case .awaitingPermission: "前往授权"
+        case .backendStalled, .storageUnavailable: "重试记录"
         default: "启用记录"
         }
     }
@@ -635,6 +670,7 @@ private struct HistoryView: View {
         switch controls.state {
         case .ready, .capturing: actions.pause()
         case .pausedByUser: actions.resume()
+        case .awaitingPermission: actions.requestPermission()
         default: actions.start()
         }
     }
@@ -798,6 +834,9 @@ private struct HistoryFrameTile: View {
                 .task(id: assetID) {
                     if let cached = cache.image(for: assetID) { image = cached; return }
                     do {
+                        // Avoid decoding full-size originals for cells skipped while scrubbing.
+                        try await Task.sleep(for: .milliseconds(90))
+                        try Task.checkCancellation()
                         let decoded = try await loader.load(assetID: assetID, maximumPixelSize: 480)
                         guard !Task.isCancelled else { return }
                         cache.insert(decoded, for: assetID)
@@ -1038,6 +1077,8 @@ private struct SettingsView: View {
                     Text("自定义记录间隔、排除应用与本地存储策略").font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("完成") { saveAndClose() }
                     .buttonStyle(.borderedProminent)
                     .tint(Color.accentColor)
@@ -1099,7 +1140,7 @@ private struct SettingsView: View {
             }
             Button("取消", role: .cancel) { }
         } message: {
-            Text("此操作将删除本机保存的所有截图和数据库记录，无法恢复。")
+            Text("将暂停采集并永久删除所有屏幕历史，无法恢复。")
         }
     }
 
@@ -1115,10 +1156,13 @@ private struct SettingsView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(screenRecordingAuthorized ? Color.green : Color.orange)
                     Spacer()
-                    Link(screenRecordingAuthorized ? "管理授权" : "前往授权", destination: screenRecordingSettingsURL)
-                        .font(.subheadline)
+                    if screenRecordingAuthorized {
+                        Link("管理授权", destination: screenRecordingSettingsURL)
+                    } else {
+                        Button("前往授权", action: actions.requestPermission).buttonStyle(.borderedProminent)
+                    }
                 }
-                Text("请在 macOS「隐私与安全性」→「屏幕与系统音频录制」中允许 ScreenRecall。若列表中没有本应用，点列表下方的“+”并选择“应用程序”中的 ScreenRecall。返回此页后状态会自动更新；如系统要求重启，请按提示操作。")
+                Text("在系统设置的录屏列表中开启 ScreenRecall。若没有此项，请拖入引导中的应用图标，或点列表下方的“+”添加。若系统提示，请退出并重新打开应用。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1242,7 +1286,7 @@ private struct SettingsView: View {
                     Text("最长保留时间")
                     Spacer()
                     Picker("", selection: $retentionHours) {
-                        ForEach([6, 12, 24, 48, 72, 168], id: \.self) {
+                        ForEach(RetentionOptions.hours, id: \.self) {
                             Text($0 >= 24 ? "\($0 / 24) 天 (\($0) 小时)" : "\($0) 小时").tag($0)
                         }
                     }
@@ -1253,7 +1297,7 @@ private struct SettingsView: View {
                     Text("磁盘容量上限")
                     Spacer()
                     Picker("", selection: $maximumGiB) {
-                        ForEach([1, 2, 4, 8, 16, 32], id: \.self) { Text("\($0) GiB").tag($0) }
+                        ForEach(RetentionOptions.maximumGiB, id: \.self) { Text("\($0) GiB").tag($0) }
                     }
                     .frame(width: 170)
                 }
@@ -1286,22 +1330,17 @@ private struct SettingsView: View {
         VStack(alignment: .leading, spacing: 18) {
             settingsCard(title: "系统与自启", icon: "power") {
                 Toggle("登录时自动启动 ScreenRecall", isOn: $loginAtStart)
-                    .onChange(of: loginAtStart) { _, enabled in
-                        let actual = actions.setLoginAtStart(enabled)
-                        if actual != enabled { loginAtStart = actual }
-                        onUpdate(HistorySettings(excludedBundleIDs: excludedIDs,
-                            retentionHours: retentionHours, maximumGiB: maximumGiB,
-                            intervalSeconds: intervalSeconds, loginAtStart: actual))
-                    }
             }
 
             settingsCard(title: "关于 ScreenRecall", icon: "info.circle") {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("ScreenRecall").font(.headline)
-                        Text("v0.6.5 (原生 macOS 应用)").font(.subheadline).foregroundStyle(.secondary)
+                        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                        Text(version.map { "v\($0) (原生 macOS 应用)" } ?? "原生 macOS 应用")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
-                    Text("隐私优先的本地轻量屏幕历史记录工具。所有截图仅保存在本机私有沙盒，零云端上传，极低功耗。")
+                    Text("隐私优先的本地轻量屏幕历史记录工具。截图保存在本机应用数据目录，ScreenRecall 不会上传截图。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Divider()
@@ -1347,6 +1386,9 @@ private struct SettingsView: View {
         guard let ids = AppPreferences.parseBundleIDs(manualBundleIDText) else {
             errorMessage = "Bundle ID 格式无效，请逐行填写，例如 com.apple.Safari。"
             return
+        }
+        if loginAtStart != settings.loginAtStart {
+            loginAtStart = actions.setLoginAtStart(loginAtStart)
         }
         actions.saveSettings(ids, retentionHours, maximumGiB, intervalSeconds)
         onUpdate(HistorySettings(excludedBundleIDs: ids, retentionHours: retentionHours,

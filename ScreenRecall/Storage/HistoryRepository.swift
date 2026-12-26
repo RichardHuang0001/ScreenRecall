@@ -59,7 +59,18 @@ struct StoredFrame: Sendable {
 final class HistoryRepository {
     let db: SQLiteDatabase
 
-    init(url: URL) throws { db = try SQLiteDatabase(url: url) }
+    init(url: URL) throws {
+        db = try SQLiteDatabase(url: url)
+        // Existing v2 databases also need the ID cursor index for the periodic audit.
+        try db.execute("CREATE INDEX IF NOT EXISTS assets_state_id ON assets(state, id)")
+        // Only explicitly preserved batches receive a grace period during a local upgrade.
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS retention_grace (
+                batch_id TEXT PRIMARY KEY REFERENCES batches(id) ON DELETE CASCADE,
+                preserved_at REAL NOT NULL
+            )
+            """)
+    }
 
     func currentEpoch() throws -> Int64 { try db.scalarInt("SELECT epoch FROM settings WHERE id=1") }
     func totalBytes() throws -> Int64 { try db.scalarInt("SELECT total_bytes FROM settings WHERE id=1") }
@@ -187,6 +198,16 @@ final class HistoryRepository {
         }
     }
 
+    func markUnreadableStaging(_ asset: StoredAsset) throws {
+        try db.transaction {
+            try db.execute("UPDATE assets SET state='missing',accounted=1 WHERE id=? AND state='staging'", [.text(asset.id)])
+            guard db.changes() == 1 else { throw HistoryError.invalidTransition }
+            try db.execute("UPDATE settings SET total_bytes=total_bytes+? WHERE id=1", [.integer(asset.byteCount)])
+            try db.execute("UPDATE frames SET status='failed',error='图片无法读取' WHERE batch_id=? AND display_order=?",
+                           [.text(asset.batchID), .integer(Int64(asset.displayOrder))])
+        }
+    }
+
     func markMissing(_ asset: StoredAsset) throws {
         try db.transaction {
             try db.execute("UPDATE assets SET state='missing',accounted=0 WHERE id=? AND state='ready'", [.text(asset.id)])
@@ -217,8 +238,12 @@ final class HistoryRepository {
     }
 
     func expiredBatchIDs(cutoff: Date, limit: Int) throws -> [String] {
-        try db.query("SELECT id FROM batches WHERE status NOT IN ('capturing','deleting') AND started_at<? ORDER BY started_at,id LIMIT ?",
-                     [.real(cutoff.timeIntervalSince1970), .integer(Int64(limit))]) { Self.text($0, 0) }
+        try db.query("""
+            SELECT id FROM batches WHERE status NOT IN ('capturing','deleting') AND started_at<?
+            AND NOT EXISTS (SELECT 1 FROM retention_grace WHERE batch_id=batches.id AND preserved_at>=?)
+            ORDER BY started_at,id LIMIT ?
+            """, [.real(cutoff.timeIntervalSince1970), .real(cutoff.timeIntervalSince1970),
+                  .integer(Int64(limit))]) { Self.text($0, 0) }
     }
 
     func oldestBatchIDs(limit: Int) throws -> [String] {
@@ -271,11 +296,19 @@ final class HistoryRepository {
         }
     }
 
-    func history(limit: Int, before: HistoryCursor? = nil) throws -> [StoredBatch] {
-        let sql = "SELECT id,started_at,expected_count,success_count,status FROM batches WHERE status!='deleting'" +
-            (before == nil ? "" : " AND (started_at<? OR (started_at=? AND id<?))") + " ORDER BY started_at DESC,id DESC LIMIT ?"
-        let values: [SQLValue] = (before.map { [.real($0.startedAt.timeIntervalSince1970),
-                                                .real($0.startedAt.timeIntervalSince1970), .text($0.id)] } ?? []) + [.integer(Int64(limit))]
+    func history(limit: Int, before: HistoryCursor? = nil, since: Date? = nil) throws -> [StoredBatch] {
+        var sql = "SELECT id,started_at,expected_count,success_count,status FROM batches WHERE status NOT IN ('capturing','deleting')"
+        var values: [SQLValue] = []
+        if let since {
+            sql += " AND started_at>=?"
+            values.append(.real(since.timeIntervalSince1970))
+        }
+        if let before {
+            sql += " AND (started_at,id)<(?,?)"
+            values += [.real(before.startedAt.timeIntervalSince1970), .text(before.id)]
+        }
+        sql += " ORDER BY started_at DESC,id DESC LIMIT ?"
+        values.append(.integer(Int64(limit)))
         return try db.query(sql, values) { statement in
             StoredBatch(id: Self.text(statement, 0), startedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)),
                         expectedCount: Int(sqlite3_column_int64(statement, 2)), successCount: Int(sqlite3_column_int64(statement, 3)),

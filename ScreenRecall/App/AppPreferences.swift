@@ -10,6 +10,20 @@ struct AppPreferences {
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
+    // Only a new install enters onboarding. If macOS restarts us during permission
+    // approval, take the user back to the opt-in screen instead of starting capture.
+    private static let pendingIntroKey = "pendingPermissionIntro.v1"
+
+    var pendingPermissionIntro: Bool {
+        get { defaults.bool(forKey: Self.pendingIntroKey) }
+        set { defaults.set(newValue, forKey: Self.pendingIntroKey) }
+    }
+
+    func isNewInstall(hasDatabase: Bool) -> Bool {
+        !hasDatabase && defaults.object(forKey: Self.enabledKey) == nil &&
+            defaults.object(forKey: Self.pendingIntroKey) == nil
+    }
+
     var captureEnabled: Bool {
         get { defaults.bool(forKey: Self.enabledKey) }
         set { defaults.set(newValue, forKey: Self.enabledKey) }
@@ -23,7 +37,7 @@ struct AppPreferences {
     var retentionHours: Int {
         get {
             let val = defaults.integer(forKey: Self.retentionHoursKey)
-            return [6, 12, 24, 48, 72, 168].contains(val) ? val : 24
+            return RetentionOptions.hours.contains(val) ? val : 24
         }
         set { defaults.set(newValue, forKey: Self.retentionHoursKey) }
     }
@@ -31,7 +45,7 @@ struct AppPreferences {
     var maximumGiB: Int {
         get {
             let val = defaults.integer(forKey: Self.maximumGiBKey)
-            return [1, 2, 4, 8, 16, 32].contains(val) ? val : 2
+            return RetentionOptions.maximumGiB.contains(val) ? val : 2
         }
         set { defaults.set(newValue, forKey: Self.maximumGiBKey) }
     }

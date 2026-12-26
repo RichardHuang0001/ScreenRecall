@@ -16,8 +16,8 @@ struct RetentionPolicy: Sendable {
                                            minimumFreeBytes: 5 * 1024 * 1024 * 1024)
 
     static func configured(hours: Int, maximumGiB: Int) -> RetentionPolicy {
-        let hours = [6, 12, 24, 48].contains(hours) ? hours : 24
-        let gib = [1, 2, 4].contains(maximumGiB) ? maximumGiB : 2
+        let hours = RetentionOptions.hours.contains(hours) ? hours : 24
+        let gib = RetentionOptions.maximumGiB.contains(maximumGiB) ? maximumGiB : 2
         let bytes = Int64(gib) * 1024 * 1024 * 1024
         return RetentionPolicy(maxAge: TimeInterval(hours * 3600), maximumBytes: bytes,
                                highWatermarkBytes: Int64(Double(bytes) * 0.95),

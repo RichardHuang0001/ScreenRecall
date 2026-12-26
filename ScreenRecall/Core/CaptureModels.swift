@@ -1,5 +1,10 @@
 import Foundation
 
+enum RetentionOptions {
+    static let hours = [6, 12, 24, 48, 72, 168]
+    static let maximumGiB = [1, 2, 4, 8, 16, 32]
+}
+
 enum CaptureState: String, Sendable, Codable {
     case idle, awaitingPermission, ready, capturing, pausedByUser
     case pausedBySystem, storageUnavailable, backendStalled, error

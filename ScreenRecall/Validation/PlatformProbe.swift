@@ -38,16 +38,18 @@ enum ProbeError: LocalizedError {
 }
 
 enum PlatformProbe {
-    static func run() async throws -> ProbeReport {
+    static func run(excludedBundleIDs: Set<String> = []) async throws -> ProbeReport {
         let start = ProcessInfo.processInfo.systemUptime
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let enumerationSeconds = ProcessInfo.processInfo.systemUptime - start
         guard !content.displays.isEmpty else { throw ProbeError.noDisplays }
 
+        let excluded = excludedBundleIDs.union([Bundle.main.bundleIdentifier].compactMap { $0 })
+        let excludedApps = content.applications.filter { excluded.contains($0.bundleIdentifier) }
         var results: [ProbeReport.Display] = []
         for display in content.displays {
             // 一块屏幕处理完成并释放 CGImage 后，再处理下一块。
-            let result = try await captureOne(display, applications: content.applications)
+            let result = try await captureOne(display, excludedApps: excludedApps)
             results.append(result)
         }
         return ProbeReport(
@@ -58,9 +60,8 @@ enum PlatformProbe {
         )
     }
 
-    private static func captureOne(_ display: SCDisplay, applications: [SCRunningApplication]) async throws -> ProbeReport.Display {
-        let selfApplications = applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
-        let filter = SCContentFilter(display: display, excludingApplications: selfApplications, exceptingWindows: [])
+    private static func captureOne(_ display: SCDisplay, excludedApps: [SCRunningApplication]) async throws -> ProbeReport.Display {
+        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
         let width = max(1, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
         let height = max(1, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
         let config = SCStreamConfiguration()

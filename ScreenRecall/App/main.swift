@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import ServiceManagement
+import OSLog
 
 /// Modern layered displays with refined depth, clean typography, and responsive state indicators.
 /// Follows macOS HIG template icon conventions; automatically tints for light/dark menu bars.
@@ -94,11 +95,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var coordinator: CaptureCoordinator?
     private var persistentSink: PersistentCaptureSink?
-    private var captureProvider: MacScreenCaptureProvider?
     private var systemEvents: SystemEventMonitor?
     private var historyController: HistoryWindowController?
+    private let permissionGuide = ScreenPermissionGuide()
     private var phase4SmokeRoot: URL?
     private var preferences = AppPreferences()
+    private var clearingHistory = false
     private var maintenanceRunning = false
     private var maintenanceAllowed = true
     private var maintenanceTask: Task<Void, Never>?
@@ -106,6 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingPrivacyChangedAt: Date?
     private var applyingPrivacyRules = false
     private var lastMaintainedBatchCount = -1
+    private let lifecycle = Logger(subsystem: Bundle.main.bundleIdentifier ?? "ScreenRecall", category: "Capture")
+    private var latestSavedAt: Date?
+    private var lastBatchText: String?
     private var currentState: CaptureState = .idle
     private var currentStateDescription = "未启动"
 
@@ -118,7 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 do {
-                    let result = try await PlatformProbe.run()
+                    let result = try await PlatformProbe.run(excludedBundleIDs: preferences.excludedBundleIDs)
                     let output = try JSONEncoder.pretty.encode(result)
                     FileHandle.standardOutput.write(output)
                     FileHandle.standardOutput.write(Data([0x0a]))
@@ -161,7 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             Task {
                 do {
-                    let report = try await PerformanceBenchmark.run(arguments: CommandLine.arguments)
+                    let report = try await PerformanceBenchmark.run(arguments: CommandLine.arguments, excludedBundleIDs: preferences.excludedBundleIDs)
                     FileHandle.standardOutput.write(try JSONEncoder.pretty.encode(report))
                     FileHandle.standardOutput.write(Data([0x0a]))
                 } catch { fputs("Performance benchmark failed: \(error)\n", stderr) }
@@ -169,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        lifecycle.notice("Started. Login item enabled: \(SMAppService.mainApp.status == .enabled, privacy: .public)")
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = item
         updateStatusIcon(.idle, description: "未启动")
@@ -176,11 +182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.action = #selector(openHistory)
         do {
             let paths = try StoragePaths()
+            let isNew = preferences.isNewInstall(hasDatabase: FileManager.default.fileExists(atPath: paths.database.path))
             let sink = try PersistentCaptureSink(paths: paths,
                 policy: .configured(hours: preferences.retentionHours, maximumGiB: preferences.maximumGiB))
-            let provider = MacScreenCaptureProvider(root: paths.staging)
+            let provider = MacScreenCaptureProvider(root: paths.staging, excludedBundleIDs: preferences.excludedBundleIDs)
             persistentSink = sink
-            captureProvider = provider
             let scheduler = CaptureScheduler(intervalSeconds: preferences.intervalSeconds)
             let coordinator = CaptureCoordinator(provider: provider, sink: sink,
                                                  scheduler: scheduler, permission: MacCapturePermission()) { [weak self] snapshot in
@@ -194,11 +200,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 do {
                     try await sink.recover()
-                    await provider.setExcludedBundleIDs(preferences.excludedBundleIDs)
+                    latestSavedAt = try? await sink.latestSuccessfulDate()
                     if preferences.captureEnabled { await coordinator.start() }
-                    else { updateStatus(await coordinator.snapshot()) }
+                    else {
+                        updateStatus(await coordinator.snapshot())
+                        if isNew || preferences.pendingPermissionIntro {
+                            if CGPreflightScreenCaptureAccess() {
+                                preferences.pendingPermissionIntro = false
+                                openHistory()
+                            } else if isNew {
+                                preferences.pendingPermissionIntro = true
+                                showPermissionGuide()
+                            }
+                        }
+                    }
                     runMaintenanceIfNeeded()
-                } catch { showResult("历史数据初始化失败：\(error.localizedDescription)") }
+                } catch {
+                    lifecycle.error("History recovery failed")
+                    currentState = .storageUnavailable
+                    currentStateDescription = "历史恢复失败，请重试"
+                    updateStatusIcon(currentState, description: currentStateDescription)
+                    showResult("历史数据初始化失败：\(error.localizedDescription)")
+                }
             }
         } catch {
             currentState = .storageUnavailable
@@ -209,7 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func makeCoordinator(sink: EphemeralCaptureSink) -> CaptureCoordinator {
-        CaptureCoordinator(provider: MacScreenCaptureProvider(), sink: sink,
+        CaptureCoordinator(provider: MacScreenCaptureProvider(excludedBundleIDs: preferences.excludedBundleIDs), sink: sink,
                            scheduler: CaptureScheduler(), permission: MacCapturePermission()) { [weak self] snapshot in
             Task { @MainActor in self?.updateStatus(snapshot) }
         }
@@ -220,19 +243,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch snapshot.state {
         case .idle: stateDescription = "未启动"
         case .awaitingPermission: stateDescription = "需要屏幕录制权限"
-        case .ready: stateDescription = "运行中"
+        case .ready: stateDescription = snapshot.lastBatch?.status == .failed ? "上次记录失败，等待重试" : "运行中"
         case .capturing: stateDescription = "正在截图"
         case .pausedByUser: stateDescription = "已暂停"
         case .pausedBySystem: stateDescription = "系统暂停"
-        case .storageUnavailable: stateDescription = "存储不可用"
+        case .storageUnavailable: stateDescription = "写入失败，等待重试"
         case .backendStalled: stateDescription = "截图后端无响应"
         case .error: stateDescription = "出错"
         }
-        updateStatusIcon(snapshot.state, description: stateDescription)
+        let changed = currentState != snapshot.state
+        if changed && (snapshot.state != .capturing && (snapshot.state != .ready || currentState != .capturing)) {
+            lifecycle.notice("Capture state: \(snapshot.state.rawValue, privacy: .public)")
+        }
+        if let batch = snapshot.lastBatch, snapshot.completedBatches != lastMaintainedBatchCount {
+            let saved = batch.outcomes.filter(\.succeeded).count
+            lastBatchText = "最近批次 \(batchStatusText(batch.status)) · \(saved)/\(batch.expectedCount) 屏"
+            if batch.status == .complete || batch.status == .partial, saved > 0 {
+                latestSavedAt = batch.startedAt
+            } else if batch.status == .failed {
+                lifecycle.error("Capture failed before or during recording")
+            }
+        }
+        let showFailure = snapshot.state == .ready && snapshot.lastBatch?.status == .failed
+        updateStatusIcon(showFailure ? .error : snapshot.state, description: stateDescription)
         currentState = snapshot.state
         currentStateDescription = stateDescription
         historyController?.controls.update(state: snapshot.state, description: stateDescription,
-            lastBatch: snapshot.lastBatch.map { "最近批次 \(batchStatusText($0.status)) · \($0.outcomes.filter(\.succeeded).count)/\($0.expectedCount) 屏" },
+            lastBatch: lastBatchText,
             intervalSeconds: preferences.intervalSeconds)
         if snapshot.completedBatches != lastMaintainedBatchCount && snapshot.state != .capturing {
             lastMaintainedBatchCount = snapshot.completedBatches
@@ -243,7 +280,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusIcon(_ state: CaptureState, description: String) {
         guard let button = statusItem?.button else { return }
-        let label = "ScreenRecall：\(description)"
+        var label = "ScreenRecall：\(description)"
+        if let latestSavedAt {
+            label += "\n最近保存：\(latestSavedAt.formatted(date: .abbreviated, time: .standard))"
+        }
         button.image = StatusBarIcon.image(for: state)
         button.title = ""
         button.imagePosition = .imageOnly
@@ -261,6 +301,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func showPermissionGuide() {
+        permissionGuide.show { [weak self] granted in
+            guard let self else { return }
+            self.preferences.pendingPermissionIntro = false
+            if granted {
+                Task { await self.coordinator?.recheckPermission() }
+                self.openHistory()
+            }
+        }
+    }
+
     @objc private func openHistory() {
         guard let sink = persistentSink else { showResult("历史数据不可用"); return }
         if historyController == nil {
@@ -269,6 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 intervalSeconds: preferences.intervalSeconds,
                 loginAtStart: SMAppService.mainApp.status == .enabled)
             let actions = HistoryActions(
+                requestPermission: { [weak self] in self?.showPermissionGuide() },
                 start: { [weak self] in self?.startCapture() },
                 pause: { [weak self] in self?.pauseCapture() },
                 resume: { [weak self] in self?.resumeCapture() },
@@ -282,8 +334,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             historyController = HistoryWindowController(sink: sink, settings: settings, actions: actions) { [weak self] in
                 self?.historyController = nil
             }
+            historyController?.controls.clearingHistory = clearingHistory
             historyController?.controls.update(state: currentState, description: currentStateDescription,
-                lastBatch: nil, intervalSeconds: preferences.intervalSeconds)
+                lastBatch: lastBatchText, intervalSeconds: preferences.intervalSeconds)
         }
         NSApplication.shared.activate(ignoringOtherApps: true)
         historyController?.window?.deminiaturize(nil)
@@ -292,7 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func runPhase4Smoke(openWindow: Bool, takeSnapshot: Bool = false) {
-        Task {
+        Task { [self] in
             do {
                 let (paths, sink) = try await HistorySmoke.makeDataset()
                 phase4SmokeRoot = paths.root
@@ -334,6 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if persistentSink != nil { lifecycle.notice("Application terminating") }
         if let phase4SmokeRoot { try? FileManager.default.removeItem(at: phase4SmokeRoot) }
     }
 
@@ -353,72 +407,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func startCapture() {
         guard let coordinator else { showResult("存储不可用，无法启用屏幕历史。"); return }
+        guard CGPreflightScreenCaptureAccess() else { showPermissionGuide(); return }
         preferences.captureEnabled = true
-        Task { await coordinator.start() }
+        Task {
+            if currentState == .backendStalled {
+                await coordinator.resetStalledBackend()
+                guard (await coordinator.snapshot()).state != .backendStalled else {
+                    showResult("上次截图仍未返回。请稍后重试，或退出并重新打开 ScreenRecall。")
+                    return
+                }
+            }
+            await coordinator.start()
+        }
     }
 
     @objc private func pauseCapture() {
         preferences.captureEnabled = false
         Task { await coordinator?.pause() }
     }
-    @objc private func resumeCapture() {
-        preferences.captureEnabled = true
-        Task { await coordinator?.start() }
-    }
+    @objc private func resumeCapture() { startCapture() }
     @objc private func manualCapture() { Task { await coordinator?.requestCapture(.manual) } }
 
     private func saveSettings(ids: Set<String>, hours: Int, gib: Int, interval: Int) {
-        let changedAt = Date()
-        preferences.excludedBundleIDs = ids
-        pendingPrivacyExclusions = ids
-        pendingPrivacyChangedAt = changedAt
-        if !applyingPrivacyRules {
-            applyingPrivacyRules = true
-            Task {
-                var applied = false
-                while let nextIDs = pendingPrivacyExclusions {
-                    let effectiveFrom = pendingPrivacyChangedAt ?? Date()
-                    pendingPrivacyExclusions = nil
-                    pendingPrivacyChangedAt = nil
-                    do {
-                        try await coordinator?.updateExcludedBundleIDs(nextIDs, changedAt: effectiveFrom)
-                        applied = true
-                    }
-                    catch {
-                        applied = false
-                        showResult("隐私排除规则未能完成更新，采集已暂停：\(error.localizedDescription)")
-                    }
-                }
-                if applied { await coordinator?.finishPrivacyUpdates() }
-                applyingPrivacyRules = false
-            }
+        if preferences.excludedBundleIDs != ids || pendingPrivacyChangedAt != nil {
+            preferences.excludedBundleIDs = ids
+            queuePrivacyUpdate(ids)
         }
+        let intervalChanged = preferences.intervalSeconds != interval
+        let retentionChanged = preferences.retentionHours != hours || preferences.maximumGiB != gib
+        guard intervalChanged || retentionChanged else { return }
         preferences.retentionHours = hours
         preferences.maximumGiB = gib
         preferences.intervalSeconds = interval
+        if intervalChanged { historyController?.controls.intervalSeconds = interval }
         Task {
-            await coordinator?.updateCaptureInterval(interval)
-            await persistentSink?.updateRetentionPolicy(.configured(hours: hours, maximumGiB: gib))
-            try? await persistentSink?.enforceRetentionCooperatively(now: Date())
+            if intervalChanged { await coordinator?.updateCaptureInterval(interval) }
+            if retentionChanged {
+                await persistentSink?.updateRetentionPolicy(.configured(hours: hours, maximumGiB: gib))
+                do { try await persistentSink?.enforceRetentionCooperatively(now: Date()) }
+                catch { showResult("历史清理未完成：\(error.localizedDescription)") }
+                await historyController?.model.reload()
+            }
         }
     }
 
-    @objc private func clearHistory() {
-        let alert = NSAlert()
-        alert.messageText = "永久清空全部屏幕历史？"
-        alert.informativeText = "此操作会删除本机保存的截图和历史记录，并暂停采集。"
-        alert.addButton(withTitle: "清空")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+    private func queuePrivacyUpdate(_ ids: Set<String>) {
+        pendingPrivacyExclusions = ids
+        // Coalesced saves and retries must revoke from the earliest unprocessed change.
+        if pendingPrivacyChangedAt == nil { pendingPrivacyChangedAt = Date() }
+        guard !applyingPrivacyRules, let coordinator else { return }
+        applyingPrivacyRules = true
+        Task {
+            defer { applyingPrivacyRules = false }
+            while let nextIDs = pendingPrivacyExclusions, let effectiveFrom = pendingPrivacyChangedAt {
+                pendingPrivacyExclusions = nil
+                pendingPrivacyChangedAt = nil
+                do {
+                    try await coordinator.updateExcludedBundleIDs(nextIDs, changedAt: effectiveFrom)
+                    if pendingPrivacyExclusions == nil {
+                        await coordinator.finishPrivacyUpdates()
+                        await historyController?.model.reload()
+                    }
+                } catch {
+                    pendingPrivacyChangedAt = effectiveFrom
+                    if pendingPrivacyExclusions == nil {
+                        showResult("隐私规则更新失败，采集已暂停。请重新保存设置。\(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+    }
+
+    // The settings sheet already confirmed this destructive action.
+    private func clearHistory() {
+        guard !clearingHistory, let coordinator else { return }
+        clearingHistory = true
+        historyController?.controls.clearingHistory = true
         preferences.captureEnabled = false
         Task {
+            let message: String
             do {
-                guard let coordinator else { throw StorageError.cleanupIncomplete }
                 try await coordinator.clearHistory()
-                await historyController?.model.reload()
-                showResult("历史已清空，采集已暂停。")
-            }
-            catch { showResult("清空失败：\(error.localizedDescription)") }
+                latestSavedAt = nil
+                lastBatchText = nil
+                updateStatus(await coordinator.snapshot())
+                message = "历史已清空，采集已暂停。"
+            } catch { message = "清空失败：\(error.localizedDescription)" }
+            historyController?.model.cache.clear()
+            await historyController?.model.reload()
+            clearingHistory = false
+            historyController?.controls.clearingHistory = false
+            showResult(message)
         }
     }
 
@@ -477,7 +556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let paths = try StoragePaths(root: root)
                 defer { try? FileManager.default.removeItem(at: root) }
                 let sink = try PersistentCaptureSink(paths: paths)
-                let coordinator = CaptureCoordinator(provider: MacScreenCaptureProvider(root: paths.staging), sink: sink,
+                let coordinator = CaptureCoordinator(provider: MacScreenCaptureProvider(root: paths.staging, excludedBundleIDs: preferences.excludedBundleIDs), sink: sink,
                                                      scheduler: CaptureScheduler(), permission: MacCapturePermission())
                 await coordinator.start()
                 await coordinator.requestCapture(.manual)
@@ -516,7 +595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 let paths = try StoragePaths(root: root)
                 let sink = try PersistentCaptureSink(paths: paths)
-                let coordinator = CaptureCoordinator(provider: MacScreenCaptureProvider(root: paths.staging), sink: sink,
+                let coordinator = CaptureCoordinator(provider: MacScreenCaptureProvider(root: paths.staging, excludedBundleIDs: preferences.excludedBundleIDs), sink: sink,
                                                      scheduler: CaptureScheduler(), permission: MacCapturePermission())
                 let wallStart = Date()
                 await coordinator.start()
@@ -550,7 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         Task {
             do {
-                let result = try await PlatformProbe.run()
+                let result = try await PlatformProbe.run(excludedBundleIDs: preferences.excludedBundleIDs)
                 let output = try JSONEncoder.pretty.encode(result)
                 let report = FileManager.default.temporaryDirectory.appendingPathComponent("screenrecall-platform-probe.json")
                 try output.write(to: report, options: .atomic)

@@ -32,7 +32,7 @@ enum PerformanceBenchmark {
         let error: String?
     }
 
-    static func run(arguments: [String]) async throws -> Report {
+    static func run(arguments: [String], excludedBundleIDs: Set<String>) async throws -> Report {
         func value(_ key: String, fallback: String) -> String {
             guard let index = arguments.firstIndex(of: key), arguments.indices.contains(index + 1) else { return fallback }
             return arguments[index + 1]
@@ -46,7 +46,7 @@ enum PerformanceBenchmark {
         let paths = try StoragePaths(root: root)
         defer { try? FileManager.default.removeItem(at: root) }
         let sink = try PersistentCaptureSink(paths: paths)
-        let provider = MacScreenCaptureProvider(root: paths.staging, outputFormat: format)
+        let provider = MacScreenCaptureProvider(root: paths.staging, outputFormat: format, excludedBundleIDs: excludedBundleIDs)
         try await sink.recover()
         var batches: [Batch] = []
         let runStart = ProcessInfo.processInfo.systemUptime

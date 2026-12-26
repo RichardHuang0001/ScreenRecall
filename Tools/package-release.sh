@@ -33,30 +33,38 @@ xcodebuild -project ScreenRecall.xcodeproj -scheme ScreenRecall -configuration R
 APP=".build/release-dd/Build/Products/Release/ScreenRecall.app"
 [ -d "$APP" ] || { echo "构建产物缺失: $APP"; exit 1; }
 
-echo "==> 2/5 剥离原签名，改用 ad-hoc 匿名签名"
+echo "==> 2/5 移除调试路径和原签名，改用 ad-hoc 匿名签名"
 codesign --remove-signature "$APP" 2>/dev/null || true
+# 普通 build 会在 Mach-O 的调试符号中保留本机源文件路径。
+xcrun strip -S "$APP/Contents/MacOS/ScreenRecall"
 codesign --force --deep --sign - --options runtime "$APP"
 
 echo "==> 3/5 校验签名身份（不得出现 Apple 开发者证书）"
-if codesign -dvvv "$APP" 2>&1 | grep -qE 'Authority=Apple'; then
-  echo "❌ 仍带 Apple 开发者身份，终止"; exit 1
+codesign --verify --deep --strict "$APP"
+SIGN_INFO="$(codesign -dvvv "$APP" 2>&1)"
+if ! grep -qx 'Signature=adhoc' <<<"$SIGN_INFO" ||
+   ! grep -qx 'TeamIdentifier=not set' <<<"$SIGN_INFO" ||
+   grep -q '^Authority=' <<<"$SIGN_INFO"; then
+  echo "❌ 未通过匿名签名检查，终止"; exit 1
 fi
 echo "  OK：匿名签名（Signature=adhoc，无 Apple Authority）"
 
-echo "==> 4/5 打包 DMG"
+echo "==> 4/5 检查发布文件中的个人邮箱、签名身份和本机路径"
+# grep 返回 1 代表无匹配，其他错误必须终止打包。
+scan_status=0
+LC_ALL=C grep -a -r -l -E '@(qq|gmail|163|126|outlook|hotmail)\.(com|cn)|Apple Development:|/Users/[A-Za-z0-9._-]+/' "$APP/Contents" >/dev/null || scan_status=$?
+if [[ "$scan_status" -ne 1 ]]; then
+  echo "❌ 发布文件未通过隐私检查，终止"; exit 1
+fi
+
+echo "==> 5/5 打包 DMG"
 mkdir -p dist
 STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
 cp -R "$APP" "$STAGE/ScreenRecall.app"
 ln -s /Applications "$STAGE/Applications"
 OUT="dist/ScreenRecall-${VERSION}-local-preview.dmg"
 rm -f "$OUT"
 hdiutil create -volname "ScreenRecall ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$OUT" >/dev/null
-rm -rf "$STAGE"
-
-echo "==> 5/5 扫描产物二进制是否残留个人邮箱 / 身份"
-if grep -a -qE '@(qq|gmail|163|126|outlook|hotmail)\.(com|cn)|Apple Development:' \
-     "$APP/Contents/MacOS/ScreenRecall"; then
-  echo "❌ 二进制仍含个人身份信息，请勿上传"; exit 1
-fi
 
 echo "✅ 完成：$OUT   （无个人信息，可安全上传 GitHub Release）"

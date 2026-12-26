@@ -19,13 +19,16 @@ enum StorageTests {
             return
         }
         do {
+            try configuredRetention()
             try await basicCommitClearAndEpoch()
             try await recoverAfterMove()
             try await recoverAfterStagingRecord()
+            try await recoverUnreadableMovedImage()
             try await recoverDatabaseTransactionFailure()
             try await recoverPartialBatch()
             try await recoverInterruptedDeletion()
             try await retentionAndMissingFile()
+            try await upgradeRetentionGrace()
             try await boundedAuditDoesNotSkipMissingRows()
             try await cooperativeRetentionClearsBacklog()
             try await clearWhileImageIsInUse()
@@ -79,6 +82,18 @@ enum StorageTests {
     private static func summary(id: UUID, started: Date, expected: Int, successes: [UInt32], status: CaptureBatchStatus) -> CaptureBatchSummary {
         CaptureBatchSummary(id: id, startedAt: started, endedAt: Date(), status: status, expectedCount: expected,
                             outcomes: successes.map { FrameOutcome(displayID: $0, succeeded: true, error: nil) }, errorSummary: nil)
+    }
+
+    private static func configuredRetention() throws {
+        for hours in [6, 12, 24, 48, 72, 168] {
+            for gib in [1, 2, 4, 8, 16, 32] {
+                let policy = RetentionPolicy.configured(hours: hours, maximumGiB: gib)
+                try expect(policy.maxAge == Double(hours * 3600), "retention duration silently changed")
+                try expect(policy.maximumBytes == Int64(gib) << 30, "storage budget silently changed")
+            }
+        }
+        let fallback = RetentionPolicy.configured(hours: -1, maximumGiB: 0)
+        try expect(fallback.maxAge == 86400 && fallback.maximumBytes == 2 << 30, "bad retention fallback")
     }
 
     private static func basicCommitClearAndEpoch() async throws {
@@ -199,6 +214,29 @@ enum StorageTests {
         try expect((try await reopened.status()).totalBytes == image.byteCount, "recovery is not idempotent")
     }
 
+    private static func recoverUnreadableMovedImage() async throws {
+        let paths = try paths()
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        let id = UUID()
+        var sink: PersistentCaptureSink? = try PersistentCaptureSink(paths: paths, faultPoints: [.afterMove])
+        try await sink!.beginBatch(id, startedAt: Date(), displays: [display(1, order: 0)], generation: 0)
+        let image = try asset(paths: paths, batchID: id, displayID: 1)
+        do { try await sink!.consume(image, batchID: id, generation: 0) }
+        catch StorageError.injected(.afterMove) {}
+        sink = nil
+        let repository = try HistoryRepository(url: paths.database)
+        let moved = try repository.assets(state: "staging")[0]
+        let url = paths.root.appendingPathComponent(moved.relativePath)
+        try Data(repeating: 0, count: Int(image.byteCount)).write(to: url)
+        let reopened = try PersistentCaptureSink(paths: paths)
+        try await reopened.recover()
+        try expect(FileManager.default.fileExists(atPath: url.path), "recovery deleted unreadable file")
+        try expect(try await reopened.status().totalBytes == image.byteCount, "retained file not accounted")
+        try await reopened.clearHistory(minimumGeneration: 1)
+        try expect(!FileManager.default.fileExists(atPath: url.path), "clear left retained file")
+        try expect(try await reopened.status().totalBytes == 0, "retained bytes not removed")
+    }
+
     private static func recoverAfterStagingRecord() async throws {
         let paths = try paths()
         defer { try? FileManager.default.removeItem(at: paths.root) }
@@ -235,9 +273,17 @@ enum StorageTests {
             throw TestFailure.assertion("SQLite trigger did not abort commit")
         } catch DatabaseError.sqlite { /* expected */ }
         try expect(try repository.assets(state: "staging").count == 1, "transaction rollback lost recovery record")
-        try repository.db.execute("DROP TRIGGER fail_asset_ready")
         sink = nil
         let reopened = try PersistentCaptureSink(paths: paths)
+        do {
+            try await reopened.recover()
+            throw TestFailure.assertion("recovery swallowed database failure")
+        } catch DatabaseError.sqlite {}
+        let staged = try repository.assets(state: "staging")
+        try expect(staged.count == 1, "recovery discarded retryable metadata")
+        try expect(FileManager.default.fileExists(atPath: paths.root.appendingPathComponent(staged[0].relativePath).path),
+                   "recovery deleted the image on a database error")
+        try repository.db.execute("DROP TRIGGER fail_asset_ready")
         try await reopened.recover()
         try expect((try await reopened.status()).totalBytes == image.byteCount, "SQLite failure recovery did not promote moved file")
     }
@@ -277,6 +323,26 @@ enum StorageTests {
         try expect((try await reopened.status()).totalBytes == 0, "total bytes not repaired after interrupted deletion")
     }
 
+    private static func upgradeRetentionGrace() async throws {
+        let paths = try paths()
+        defer { try? FileManager.default.removeItem(at: paths.root) }
+        let sink = try PersistentCaptureSink(paths: paths, policy: .configured(hours: 168, maximumGiB: 8))
+        let now = Date()
+        let id = UUID()
+        try await sink.beginBatch(id, startedAt: now, displays: [display(1, order: 0)], generation: 0)
+        try await sink.finish(summary(id: id, started: now, expected: 1, successes: [], status: .failed), generation: 0)
+        let repository = try HistoryRepository(url: paths.database)
+        let upgrade = now.addingTimeInterval(12 * 86400)
+        try repository.db.execute("INSERT INTO retention_grace(batch_id,preserved_at) VALUES(?,?)",
+                                  [.text(id.uuidString), .real(upgrade.timeIntervalSince1970)])
+        try await sink.enforceRetention(now: upgrade.addingTimeInterval(6 * 86400))
+        try expect(try await sink.history().first?.id == id.uuidString, "preserved history expired early")
+        try expect(try repository.oldestBatchIDs(limit: 1) == [id.uuidString], "grace bypassed capacity limit")
+        try await sink.enforceRetention(now: upgrade.addingTimeInterval(7 * 86400 + 1))
+        try expect(try await sink.history().isEmpty, "upgrade grace did not expire")
+        try expect(try repository.db.scalarInt("SELECT COUNT(*) FROM retention_grace") == 0, "orphaned grace row")
+    }
+
     private static func retentionAndMissingFile() async throws {
         let paths = try paths()
         defer { try? FileManager.default.removeItem(at: paths.root) }
@@ -299,7 +365,13 @@ enum StorageTests {
         try await sink.finish(summary(id: newID, started: now, expected: 1, successes: [1], status: .complete), generation: 0)
         let repository = try HistoryRepository(url: paths.database)
         let ready = try repository.assets(state: "ready").first!
-        try FileManager.default.removeItem(at: paths.root.appendingPathComponent(ready.relativePath))
+        let url = paths.root.appendingPathComponent(ready.relativePath)
+        try Data([0]).write(to: url)
+        _ = try await sink.auditReadyAssets(limit: 10, offset: 0)
+        _ = try await sink.auditNextReadyAssets()
+        try expect(FileManager.default.fileExists(atPath: url.path), "background audit deleted unreadable image")
+        try expect(try repository.assets(state: "ready").count == 1, "audit marked an existing image missing")
+        try FileManager.default.removeItem(at: url)
         _ = try await sink.auditReadyAssets(limit: 10, offset: 0)
         try expect((try await sink.status()).totalBytes == 0, "missing file not removed from byte total")
         try expect(try repository.assets(state: "missing").count == 1, "missing asset state not recorded")
@@ -411,11 +483,22 @@ enum StorageTests {
         } catch StorageError.injected(.afterBatchInsert) { /* expected */ }
         let folder = paths.staging.appendingPathComponent(id.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let link = paths.staging.appendingPathComponent(UUID().uuidString)
+        let outside = paths.root.appendingPathComponent("unrelated")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let sentinel = outside.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: sentinel)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        do {
+            _ = try AssetFileStore(paths: paths).resolve("staging/\(link.lastPathComponent)/keep.txt")
+            throw TestFailure.assertion("linked staging folder accepted")
+        } catch AssetStoreError.outsideRoot {}
         let incomplete = folder.appendingPathComponent("partial.jpg")
         try Data([0xff, 0xd8, 0x00]).write(to: incomplete)
         sink = nil
         let reopened = try PersistentCaptureSink(paths: paths)
         try await reopened.recover()
+        try expect(FileManager.default.fileExists(atPath: sentinel.path), "staging cleanup followed an external link")
         try expect(!FileManager.default.fileExists(atPath: incomplete.path), "half-encoded orphan remained")
         try expect((try await reopened.history()).first?.status == "interrupted", "batch-start crash not marked interrupted")
     }
@@ -450,6 +533,10 @@ enum StorageTests {
         try expect(first.map(\.id) == [ids[2].uuidString, ids[1].uuidString], "history sort order wrong")
         let second = try await sink.history(limit: 2, before: first[1].cursor)
         try expect(second.map(\.id) == [ids[0].uuidString], "history page cursor wrong")
+        let boundary = first[1].startedAt
+        let ranged = try await sink.history(limit: 2, before: first[0].cursor, since: boundary)
+        try expect(ranged.map(\.id) == [ids[1].uuidString], "time bounds must apply together")
+        try expect(try await sink.history(before: first[1].cursor, since: boundary).isEmpty, "pagination escaped time range")
         let duplicateTime = Date()
         let a = UUID()
         let b = UUID()
